@@ -4,6 +4,8 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const AfricasTalking = require("africastalking");
+const { initializeApp, cert } = require("firebase-admin/app");
+const { getAuth } = require("firebase-admin/auth");
 
 const app = express();
 
@@ -12,6 +14,27 @@ app.use(cors({
 }));
 
 app.use(express.json({ limit: "100kb" }));
+
+// Firebase Admin configuration
+const serviceAccount = {
+    projectId: process.env.FIREBASE_PROJECT_ID,
+    clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
+    privateKey: process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, "\n")
+};
+
+if (
+    !serviceAccount.projectId ||
+    !serviceAccount.clientEmail ||
+    !serviceAccount.privateKey
+) {
+    throw new Error("Firebase Admin environment variables are missing.");
+}
+
+initializeApp({
+    credential: cert(serviceAccount)
+});
+
+const firebaseAuth = getAuth();
 
 // Africa's Talking configuration
 const AT = AfricasTalking({
@@ -26,23 +49,42 @@ app.get("/", (req, res) => {
     res.json({
         status: "online",
         service: "SANYU Hospital SMS Gateway",
-        provider: "Africa's Talking"
+        provider: "Africa's Talking",
+        authentication: "Firebase"
     });
 });
 
-// Send SMS
-app.post("/send-sms", async (req, res) => {
+// Verify Firebase login token
+async function verifyFirebaseUser(req, res, next) {
     try {
-        // Gateway authentication
-        const token = req.headers["x-sms-token"];
+        const authHeader = req.headers.authorization || "";
 
-        if (!process.env.SMS_GATEWAY_TOKEN ||
-            token !== process.env.SMS_GATEWAY_TOKEN) {
+        if (!authHeader.startsWith("Bearer ")) {
             return res.status(401).json({
-                message: "Unauthorized request."
+                message: "Please log in to send SMS."
             });
         }
 
+        const idToken = authHeader.substring(7);
+
+        const decodedToken = await firebaseAuth.verifyIdToken(idToken, true);
+
+        req.user = decodedToken;
+
+        next();
+
+    } catch (error) {
+        console.error("AUTH ERROR:", error.message);
+
+        return res.status(401).json({
+            message: "Authentication failed. Please log in again."
+        });
+    }
+}
+
+// Send SMS - Firebase authentication required
+app.post("/send-sms", verifyFirebaseUser, async (req, res) => {
+    try {
         const { message, recipients } = req.body;
 
         if (
@@ -90,7 +132,12 @@ app.post("/send-sms", async (req, res) => {
         // Submit to Africa's Talking
         const result = await sms.send(options);
 
-        console.log("SMS submitted:", numbers.length);
+        console.log(
+            "SMS submitted:",
+            numbers.length,
+            "recipients. Firebase UID:",
+            req.user.uid
+        );
 
         return res.json({
             success: true,
@@ -113,7 +160,5 @@ app.post("/send-sms", async (req, res) => {
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
-    console.log(
-        `SANYU SMS Gateway running on port ${PORT}`
-    );
+    console.log(`SANYU SMS Gateway running on port ${PORT}`);
 });
